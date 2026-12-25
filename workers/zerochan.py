@@ -15,6 +15,14 @@ def _derive_img_url(item):
             return no_thumb
     return None
 
+def safe_filename(post_id, img_url):
+    """Build the filename from the post id (like the other workers), never
+    from the remote URL: an unquoted name like ../../x could escape tag_dir."""
+    last = urllib.parse.urlparse(img_url).path.rsplit("/", 1)[-1]
+    ext = re.sub(r"[^A-Za-z0-9]", "", last.rsplit(".", 1)[-1])[:5] if "." in last else ""
+    return f"{int(post_id)}.{ext or 'jpg'}"
+
+
 class ZerochanWorker(BaseDownloader):
     def __init__(self, tag, amount, net_config):
         super().__init__("zero", "Zerochan", amount, net_config)
@@ -92,7 +100,7 @@ class ZerochanWorker(BaseDownloader):
             else:
                 tags_list = [str(t).strip() for t in tags_raw if str(t).strip()]
 
-            filename = urllib.parse.unquote(img_url.split('/')[-1])
+            filename = safe_filename(post_id, img_url)
             filepath = os.path.join(self.tag_dir, filename)
 
             if await self.enqueue_download(img_url, filepath, filename, tags_list, []):
