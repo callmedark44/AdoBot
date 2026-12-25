@@ -5,12 +5,38 @@ import time
 import requests
 import asyncio
 import hashlib
-import urllib3
 from PIL import Image, PngImagePlugin
 
 import dedup_store
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+# Hard cap per downloaded file. Telegram's Bot API rejects documents over
+# 50 MB anyway, and an unbounded stream can fill the (Railway) volume.
+MAX_DOWNLOAD_BYTES = int(os.getenv("MAX_DOWNLOAD_BYTES", str(50 * 1024 * 1024)))
+
+
+def tls_verify(net_config):
+    """TLS verification is on unless explicitly opted out in net_config."""
+    return bool(net_config.get("verify_tls", True))
+
+
+def exceeds_cap(size, cap=MAX_DOWNLOAD_BYTES):
+    return bool(size) and size > cap
+
+
+class DownloadTooLarge(IOError):
+    pass
+
+
+def atomic_write_json(path, data, **dump_kwargs):
+    """Write JSON via tmp file + os.replace so a crash mid-write can't
+    leave a truncated file behind."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, **dump_kwargs)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MASTER_FOLDER = os.path.normpath(os.path.join(os.getenv("DATA_DIR", BASE_DIR), "Rem God"))
@@ -53,9 +79,7 @@ def load_gallery():
 
 def save_gallery(data):
     with GALLERY_LOCK:
-        os.makedirs(os.path.dirname(GALLERY_FILE), exist_ok=True)
-        with open(GALLERY_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+        atomic_write_json(GALLERY_FILE, data, indent=2)
 
 def add_to_gallery(site, filename, filepath, tags_list, artists):
     with GALLERY_LOCK:
@@ -105,7 +129,7 @@ def save_history(site_root, history_set):
     hist_path = os.path.join(site_root, "download_history.json")
     with HISTORY_LOCK:
         try:
-            with open(hist_path, "w", encoding="utf-8") as f: json.dump(list(history_set), f, indent=4)
+            atomic_write_json(hist_path, list(history_set), indent=4)
         except Exception as e: print(f"Error saving history: {e}")
 
 # ==========================================
@@ -146,7 +170,7 @@ class BaseDownloader:
             session.proxies = {"http": p, "https": p}
         else:
             session.proxies = {"http": "", "https": "", "no_proxy": "*"}
-        session.verify = self.net_config.get("verify_tls", False)
+        session.verify = tls_verify(self.net_config)
 
         session.headers.update({
             "User-Agent": "RemGodCatcher/4.0 (by RemLover on GitHub)",
@@ -170,6 +194,9 @@ class BaseDownloader:
             file_size = int(resp.headers.get('Content-Length', 0))
         except Exception:
             pass
+        if exceeds_cap(file_size):
+            self.log(f"[SKIP] {filename}: {file_size} bytes exceeds cap {MAX_DOWNLOAD_BYTES}")
+            return False
         self.total_bytes += file_size
         self.download_queue.put_nowait((url, filepath, filename, tags_list, artists, file_size))
         return True
@@ -183,6 +210,9 @@ class BaseDownloader:
                 r = await asyncio.to_thread(self.session.get, url, stream=True, timeout=180, headers={"Referer": url})
                 r.raise_for_status()
                 content_length = int(r.headers.get('Content-Length', 0)) or file_size
+                if exceeds_cap(content_length):
+                    raise DownloadTooLarge(
+                        f"{filename}: {content_length} bytes exceeds cap {MAX_DOWNLOAD_BYTES}")
                 if content_length and (content_length != file_size):
                     diff = content_length - file_size
                     self.total_bytes += diff
@@ -193,8 +223,11 @@ class BaseDownloader:
                     with open(filepath, 'wb') as f:
                         for chunk in r.iter_content(65536):
                             if self.stop_event.is_set(): break
-                            f.write(chunk)
                             downloaded += len(chunk)
+                            if exceeds_cap(downloaded):
+                                raise DownloadTooLarge(
+                                    f"{filename}: stream exceeded cap {MAX_DOWNLOAD_BYTES}")
+                            f.write(chunk)
                 await asyncio.to_thread(write_file)
 
                 if self.stop_event.is_set():
@@ -248,6 +281,11 @@ class BaseDownloader:
                 send_tags(self.name, filename, tags_list, artists, rel_path)
                 return True
 
+            except DownloadTooLarge as e:
+                # Retrying can't shrink the file; drop the partial and stop.
+                if os.path.exists(filepath): os.remove(filepath)
+                self.log(f"[SKIP] {e}")
+                return False
             except Exception as e:
                 if self.stop_event.is_set(): break
                 if attempt < self.dl_retries - 1: await asyncio.sleep(2)

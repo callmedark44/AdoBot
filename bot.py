@@ -19,6 +19,18 @@ os.makedirs(os.path.join(_BOT_DIR, "database"), exist_ok=True)
 os.makedirs(os.path.dirname(DB_FILE), exist_ok=True)
 
 DEFAULT_AMOUNT = 5
+# Per-request cap (typed counts used to allow 100). Env-tunable.
+MAX_FETCH_COUNT = max(1, int(os.getenv("MAX_FETCH_COUNT", "20")))
+# TLS verification stays on unless the operator explicitly opts out
+# (e.g. behind an intercepting proxy). Never hardcode this off.
+VERIFY_TLS = os.getenv("VERIFY_TLS", "true").strip().lower() not in ("0", "false", "no", "off")
+# Optional chat allowlist: comma-separated chat ids. Empty = any group
+# the bot is added to (previous behaviour).
+ALLOWED_CHAT_IDS = {c.strip() for c in os.getenv("ALLOWED_CHAT_IDS", "").split(",") if c.strip()}
+
+def chat_allowed(chat_id):
+    return not ALLOWED_CHAT_IDS or str(chat_id) in ALLOWED_CHAT_IDS
+
 _APP_LOOP = None
 
 PAGE_SIZE = 10
@@ -47,20 +59,47 @@ FETCHERS = {
 
 # ── per-user prefs (send mode only) ──────────────────────
 _LOCK = threading.Lock()
+def _read_json(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
 def _load_users():
     with _LOCK:
-        if os.path.exists(DB_FILE):
-            try:
-                with open(DB_FILE, encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                return {}
+        if not os.path.exists(DB_FILE):
+            return {}
+        try:
+            return _read_json(DB_FILE)
+        except Exception:
+            pass
+        # Corrupt main file: fall back to the backup instead of returning {}
+        # (which the next save would persist, wiping everyone's prefs).
+        try:
+            data = _read_json(DB_FILE + ".bak")
+            print(f"[DB] {DB_FILE} corrupt; recovered {len(data)} users from backup")
+            shared.atomic_write_json(DB_FILE, data, indent=2)
+            return data
+        except Exception:
+            pass
+        # No usable backup: move the corrupt file aside for manual recovery
+        # rather than overwriting it on the next save.
+        try:
+            os.replace(DB_FILE, DB_FILE + ".corrupt")
+            print(f"[DB] {DB_FILE} corrupt and no backup; moved to {DB_FILE}.corrupt")
+        except OSError:
+            pass
         return {}
 
 def _save_users(data):
     with _LOCK:
-        with open(DB_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+        # Keep the last good file as .bak, then write atomically.
+        try:
+            _read_json(DB_FILE)
+            with open(DB_FILE, encoding="utf-8") as src, \
+                 open(DB_FILE + ".bak", "w", encoding="utf-8") as dst:
+                dst.write(src.read())
+        except Exception:
+            pass
+        shared.atomic_write_json(DB_FILE, data, indent=2)
 
 def user_pref(uid, key, default):
     return _load_users().get(str(uid), {}).get("_prefs", {}).get(key, default)
@@ -255,10 +294,10 @@ async def cmd_fetch(message: types.Message, bot: Bot):
     # If count not provided, prompt user
     if count is None:
         _COUNT_PENDING[uid] = {"name": name, "source": skey, "tag": tag, "send_as_doc": send_as_doc}
-        await message.answer(f"{name} • {tag} — how many? (1-100)")
+        await message.answer(f"{name} • {tag} — how many? (1-{MAX_FETCH_COUNT})")
         return
 
-    count = max(1, min(count, 100))
+    count = max(1, min(count, MAX_FETCH_COUNT))
     await message.answer(f"Fetching {count} for {name} from {label} ({tag})… {'as files' if send_as_doc else 'as HD photos'}")
     asyncio.create_task(_fetch_and_send(message.chat.id, uid, name, skey, tag, count, bot, force_doc=send_as_doc))
 
@@ -416,7 +455,7 @@ async def _fetch_and_send(chat_id, uid, name, skey, tag, count, bot: Bot, force_
     try:
         proxy = os.getenv("https_proxy") or os.getenv("http_proxy")
         net_config = {"use_proxy": bool(proxy), "proxy_url": proxy or "",
-                      "verify_tls": False, "anti_ban_pause": 1.0,
+                      "verify_tls": VERIFY_TLS, "anti_ban_pause": 1.0,
                       "api_timeout": 10, "retry_wait": 3, "download_retries": 5}
 
         send_queue = asyncio.Queue()
@@ -614,7 +653,9 @@ async def _groups_only(handler, event, data):
         chat = getattr(msg, "chat", None)
     if not chat or chat.type not in ("group", "supergroup"):
         return
-    _KNOWN_CHATS.add(str(chat.id))
+    if not chat_allowed(chat.id):
+        return
+    _remember_chat(chat.id)
     return await handler(event, data)
 
 async def on_message(message: types.Message, bot: Bot):
@@ -629,10 +670,10 @@ async def on_message(message: types.Message, bot: Bot):
             count = int(text)
             if count < 1:
                 count = 1
-            if count > 100:
-                count = 100
+            if count > MAX_FETCH_COUNT:
+                count = MAX_FETCH_COUNT
         except ValueError:
-            await message.reply("Please enter a number (1-100).")
+            await message.reply(f"Please enter a number (1-{MAX_FETCH_COUNT}).")
             _COUNT_PENDING[uid] = st
             return
         await _fetch_and_send(message.chat.id, uid, st["name"], st["source"], st["tag"], count, bot)
@@ -643,13 +684,32 @@ async def on_message(message: types.Message, bot: Bot):
 
 # ── random art feature ────────────────────────────────────
 # Track chats we've seen so scheduler only posts where the bot is present.
-_KNOWN_CHATS: set[str] = set()
+# Persisted so the 4-hourly post survives restarts (Bot API can't list chats).
+KNOWN_CHATS_FILE = os.path.join(os.getenv("DATA_DIR", _BOT_DIR), "known_chats.json")
+def _load_known_chats():
+    try:
+        return {str(c) for c in _read_json(KNOWN_CHATS_FILE)}
+    except Exception:
+        return set()
+_KNOWN_CHATS: set[str] = _load_known_chats()
+
+def _remember_chat(chat_id):
+    cid = str(chat_id)
+    if cid in _KNOWN_CHATS or not chat_allowed(cid):
+        return
+    _KNOWN_CHATS.add(cid)
+    try:
+        shared.atomic_write_json(KNOWN_CHATS_FILE, sorted(_KNOWN_CHATS))
+    except Exception as e:
+        print(f"[DB] could not persist known chats: {e}")
 
 async def on_chat_member(update: types.ChatMemberUpdated, bot: Bot):
     """When a new member joins a chat, send them a random art."""
 
     if update.new_chat_member.status in ("member", "creator", "administrator"):
-        _KNOWN_CHATS.add(str(update.chat.id))
+        if not chat_allowed(update.chat.id):
+            return
+        _remember_chat(update.chat.id)
         await _send_random_art(bot, update.chat.id, uid=None)
         await bot.send_message(update.chat.id, "🎉 Welcome! Here's some art.")
 
